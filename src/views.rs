@@ -104,18 +104,6 @@ window.addEventListener('DOMContentLoaded', async () => {{
     )
 }
 
-#[cfg(test)]
-mod theme_studio_tests {
-    use super::layout;
-
-    #[test]
-    fn theme_studio_link_uses_studio_port() {
-        let html = layout("");
-        assert!(html.contains("href=\"http://127.0.0.1:8762/\""));
-        assert!(!html.contains("127.0.0.1:8761"));
-    }
-}
-
 fn status_class(status: &StackStatus) -> &'static str {
     match status {
         StackStatus::Running => "status-running",
@@ -517,4 +505,16 @@ pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod theme_studio_tests {
+    use super::layout;
+
+    #[test]
+    fn theme_studio_link_uses_studio_port() {
+        let html = layout("");
+        assert!(html.contains("href=\"http://127.0.0.1:8762/\""));
+        assert!(!html.contains("127.0.0.1:8761"));
+    }
 }
