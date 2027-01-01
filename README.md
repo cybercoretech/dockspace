@@ -16,9 +16,10 @@ Scans a root directory (`~/Containers` by default — see
 every subdirectory containing a `compose.yaml`/`docker-compose.yml`, and
 for each one shows:
 
-- live status (`docker compose ps`, refreshed every 4s via htmx polling) —
+- live status (one `docker ps` covering every stack, refreshed every 4s via
+  htmx polling while the tab is visible) —
   Running / Partial / Stopped / **Unknown** (distinct on purpose: means
-  `docker compose ps` itself failed — daemon unreachable, permission
+  `docker ps` itself failed — daemon unreachable, permission
   denied — not "definitely stopped") / **Working…** (an action is running
   in the background right now — see below)
 - every service name and published port, parsed straight from the
@@ -32,6 +33,9 @@ for each one shows:
   doing nothing.
 - a **per-service breakdown** on each card (each container's own state,
   not just the rolled-up badge)
+- **what it is and where to go**: a one-line description plus Open / Docs /
+  Source links, and a **Guide** page rendered from the stack's own
+  `README.md` — see [Card details and guides](#card-details-and-guides)
 - a **filter box** on the dashboard — narrows the grid to stacks/services
   matching what you type, client-side, no round trip
 - a log viewer: a manual-refresh snapshot (`docker compose logs --tail
@@ -62,6 +66,25 @@ same approach as [cyberfleet](https://github.com/cybercoretech/cyberfleet)'s
 git integration: exact behavior parity with running the command yourself,
 instead of reimplementing Docker Engine API semantics against a crate that
 has to track every daemon version.
+
+## Card details and guides
+
+Both are optional and live with the stack, so there is no registry to keep:
+
+```yaml
+# compose.yaml: Docker Compose ignores top-level keys that start with x-
+x-dockspace:
+  about: Photo and video library.
+  docs: https://docs.immich.app/
+  source: https://github.com/immich-app/immich
+  open:                       # active only while the stack is running
+    - label: Open
+      url: http://localhost:20204
+```
+
+A `README.md` in the same folder becomes the card's **Guide** page. Only
+`http(s)` links are kept, and raw HTML is shown as text, because the page
+shares an origin with the buttons that control Docker.
 
 ## Theming
 

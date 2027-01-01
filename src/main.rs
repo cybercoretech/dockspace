@@ -63,6 +63,7 @@ async fn main() {
         .route("/stacks/:id/up", post(action_up))
         .route("/stacks/:id/down", post(action_down))
         .route("/stacks/:id/restart", post(action_restart))
+        .route("/stacks/:id/guide", get(guide_view))
         .route("/stacks/:id/logs", get(logs_view))
         .route("/stacks/:id/logs/refresh", get(logs_refresh))
         .route("/stacks/:id/logs/stream", get(logs_stream_sse))
@@ -150,9 +151,8 @@ async fn api_summary(State(state): State<AppState>) -> Json<serde_json::Value> {
     let stacks = scanner::scan(&state.root);
     let (mut running, mut partial, mut stopped, mut unknown, mut working) = (0, 0, 0, 0, 0);
 
-    // Same concurrency fix as render_all_cards — see its comment. Stacks
-    // already mid-action are resolved locally (no docker call needed) and
-    // don't join the concurrent batch at all.
+    // Stacks already mid-action are counted as working, whatever their
+    // containers say right now.
     let mut to_check = Vec::new();
     for stack in &stacks {
         if state.pending.lock().unwrap().contains(&stack.name) {
@@ -161,12 +161,10 @@ async fn api_summary(State(state): State<AppState>) -> Json<serde_json::Value> {
             to_check.push(stack);
         }
     }
-    let futures = to_check.iter().map(|stack| {
+    let snapshot = dockercmd::snapshot().await;
+    for stack in to_check {
         let compose_path = stack.abs_path.join(&stack.compose_file);
-        async move { dockercmd::derive_status(&dockercmd::ps(&compose_path).await) }
-    });
-    for status in futures_util::future::join_all(futures).await {
-        match status {
+        match dockercmd::derive_status(&dockercmd::containers_for(&snapshot, &compose_path)) {
             dockercmd::StackStatus::Running => running += 1,
             dockercmd::StackStatus::Partial => partial += 1,
             dockercmd::StackStatus::Stopped => stopped += 1,
@@ -189,15 +187,15 @@ async fn api_summary(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// (Nightwatch). `id` is the URL-safe name the `/stacks/:id/*` routes take.
 async fn api_stacks(State(state): State<AppState>) -> Json<serde_json::Value> {
     let stacks = scanner::scan(&state.root);
-    let futures = stacks.iter().map(|stack| {
+    let snapshot = dockercmd::snapshot().await;
+    let list: Vec<serde_json::Value> = stacks.iter().map(|stack| {
         let compose_path = stack.abs_path.join(&stack.compose_file);
         let working = state.pending.lock().unwrap().contains(&stack.name);
         let last_error = state.last_error.lock().unwrap().get(&stack.name).cloned();
-        async move {
             let ps = if working {
                 Err("action in progress".to_string())
             } else {
-                dockercmd::ps(&compose_path).await
+                dockercmd::containers_for(&snapshot, &compose_path)
             };
             let status = dockercmd::derive_status(&ps);
             let containers: Vec<serde_json::Value> = ps
@@ -217,9 +215,7 @@ async fn api_stacks(State(state): State<AppState>) -> Json<serde_json::Value> {
                 "containers": containers,
                 "last_error": last_error,
             })
-        }
-    });
-    let list = futures_util::future::join_all(futures).await;
+    }).collect();
     Json(serde_json::json!({ "stacks": list }))
 }
 
@@ -233,26 +229,27 @@ async fn api_stack_logs(
     Ok(Json(serde_json::json!({ "logs": text })))
 }
 
-/// Every stack's status is an independent `docker compose ps` — awaiting
-/// them one at a time made total latency scale with stack count (19 stacks
-/// × ~150-300ms of subprocess overhead each easily passed a 2s client-side
-/// timeout, e.g. Mission Control's HUD panel). Running them concurrently
-/// bounds latency to the slowest single stack instead of the sum of all of
-/// them; `join_all` preserves input order so the grid doesn't reshuffle.
+/// One `docker ps` covers every card, so the cost of a refresh doesn't grow
+/// with the number of stacks.
 async fn render_all_cards(state: &AppState) -> String {
     let stacks = scanner::scan(&state.root);
-    let futures = stacks.iter().map(|stack| render_one_card(state, stack));
-    futures_util::future::join_all(futures).await.concat()
+    let snapshot = dockercmd::snapshot().await;
+    stacks
+        .iter()
+        .map(|stack| render_one_card(state, stack, &snapshot))
+        .collect()
 }
 
-async fn render_one_card(state: &AppState, stack: &scanner::Stack) -> String {
+fn render_one_card(
+    state: &AppState,
+    stack: &scanner::Stack,
+    snapshot: &Result<dockercmd::Snapshot, String>,
+) -> String {
     let working = state.pending.lock().unwrap().contains(&stack.name);
     let error = state.last_error.lock().unwrap().get(&stack.name).cloned();
 
     if working {
-        // Skip the docker ps round-trip entirely while an action's in
-        // flight — the daemon can be fully occupied pulling a large image
-        // and a status query would just queue up behind it.
+        // Mid-action, container states are in flux; show WORKING instead.
         return views::stack_card(
             stack,
             &dockercmd::StackStatus::Unknown,
@@ -263,7 +260,7 @@ async fn render_one_card(state: &AppState, stack: &scanner::Stack) -> String {
     }
 
     let compose_path = stack.abs_path.join(&stack.compose_file);
-    let ps_result = dockercmd::ps(&compose_path).await;
+    let ps_result = dockercmd::containers_for(snapshot, &compose_path);
     let status = dockercmd::derive_status(&ps_result);
     let containers = ps_result.as_ref().ok().map(|v| v.as_slice());
     views::stack_card(stack, &status, false, error.as_deref(), containers)
@@ -324,6 +321,19 @@ async fn action_down(State(state): State<AppState>, AxPath(id): AxPath<String>) 
 }
 async fn action_restart(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Html<String> {
     run_action(state, id, "restart").await
+}
+
+async fn guide_view(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Html<String> {
+    let Some(stack) = find_stack(&state, &id) else {
+        return page("<p class=\"muted\">stack not found.</p>".to_string());
+    };
+    let path = stack.abs_path.join(scanner::GUIDE_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => page(views::guide_page(&stack.name, &text)),
+        Err(_) => {
+            page("<p class=\"muted\">This stack has no guide (README.md) yet.</p>".to_string())
+        }
+    }
 }
 
 async fn logs_view(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Html<String> {
