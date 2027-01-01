@@ -4,7 +4,8 @@
 //! instead of reimplementing Docker Engine API semantics against a crate
 //! that has to keep up with every daemon version.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -28,77 +29,92 @@ pub enum StackStatus {
     Unknown,
 }
 
+#[derive(Clone)]
 pub struct ContainerState {
     pub service: String,
     pub state: String,
+    /// Docker's container name — what `/api/container/:name/*` takes.
+    pub name: String,
 }
 
-/// `docker compose -f <path> ps --format json`. Handles both response
-/// shapes seen across compose versions: one JSON array, or newline-
-/// delimited JSON (one object per line).
-pub async fn ps(compose_path: &Path) -> Result<Vec<ContainerState>, String> {
+/// Every running container on the host, from a single `docker ps`. This
+/// replaced one `docker compose ps` per stack per refresh, which kept
+/// several CPU cores busy once there were dozens of stacks. Like `compose
+/// ps`, it leaves out exited containers.
+pub async fn snapshot() -> Result<Snapshot, String> {
+    const FORMAT: &str = "{{.Names}}\t{{.State}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"com.docker.compose.oneoff\"}}\t{{.Label \"com.docker.compose.project.config_files\"}}";
     let mut cmd = Command::new("docker");
-    cmd.arg("compose")
-        .arg("-f")
-        .arg(compose_path)
-        .arg("ps")
-        .arg("--format")
-        .arg("json")
-        // Without this, a timed-out call above just stops waiting — the
-        // orphaned docker/docker-compose process keeps running (and can
-        // still itself be the thing wedged, piling up one more zombie per
-        // poll). Killing it on drop is what makes the timeout actually
-        // bound resource use, not just response latency.
+    cmd.args(["ps", "--no-trunc", "--filter"])
+        .arg("label=com.docker.compose.project")
+        .args(["--format", FORMAT])
+        // Without this a timed-out call would leave its process running.
         .kill_on_drop(true);
 
     let out = match tokio::time::timeout(PS_TIMEOUT, cmd.output()).await {
         Ok(result) => result.map_err(|e| e.to_string())?,
         Err(_) => {
             return Err(format!(
-                "timed out after {PS_TIMEOUT:?} waiting on docker compose ps"
+                "timed out after {PS_TIMEOUT:?} waiting on docker ps"
             ))
         }
     };
-
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut result = Vec::new();
-
-    let parsed_as_array: Option<Vec<serde_json::Value>> = serde_json::from_str(&text).ok();
-    if let Some(arr) = parsed_as_array {
-        for v in arr {
-            result.push(container_from_value(&v));
-        }
-    } else {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                result.push(container_from_value(&v));
-            }
-        }
-    }
-
-    Ok(result)
+    Ok(parse_snapshot(&String::from_utf8_lossy(&out.stdout)))
 }
 
-fn container_from_value(v: &serde_json::Value) -> ContainerState {
-    ContainerState {
-        service: v
-            .get("Service")
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        state: v
-            .get("State")
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .to_string(),
+/// Running containers grouped by the compose file that started them.
+pub type Snapshot = HashMap<PathBuf, Vec<ContainerState>>;
+
+/// Parses `snapshot`'s tab-separated rows: name, state, service, one-off
+/// flag, and the comma-separated compose files the project was started with.
+fn parse_snapshot(text: &str) -> Snapshot {
+    let mut by_file = Snapshot::new();
+    for line in text.lines() {
+        let mut cols = line.splitn(5, '\t');
+        let (Some(name), Some(state), Some(service), Some(oneoff), Some(files)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        if oneoff == "True" {
+            continue; // `docker compose run` leftovers; `compose ps` hides them too
+        }
+        for file in files.split(',').filter(|f| !f.is_empty()) {
+            by_file
+                .entry(real_path(Path::new(file)))
+                .or_default()
+                .push(ContainerState {
+                    service: service.to_string(),
+                    state: state.to_string(),
+                    name: name.to_string(),
+                });
+        }
+    }
+    by_file
+}
+
+/// Resolves symlinks so a stack started through one still matches.
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// One stack's slice of a snapshot, in the shape `derive_status` takes.
+pub fn containers_for(
+    snapshot: &Result<Snapshot, String>,
+    compose_path: &Path,
+) -> Result<Vec<ContainerState>, String> {
+    match snapshot {
+        Ok(snap) => Ok(snap
+            .get(&real_path(compose_path))
+            .cloned()
+            .unwrap_or_default()),
+        Err(e) => Err(e.clone()),
     }
 }
 
@@ -614,5 +630,53 @@ pub async fn prune(kind: &str) -> (bool, String) {
             (out.status.success(), text)
         }
         Err(e) => (false, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    const PS: &str = "nc_app\trunning\tapp\tFalse\t/c/services/nextcloud/compose.yaml\n\
+        nc_db\tpaused\tdb\tFalse\t/c/services/nextcloud/compose.yaml\n\
+        nc_run\trunning\tapp\tTrue\t/c/services/nextcloud/compose.yaml\n\
+        pg\trunning\tpostgres\tFalse\t/c/dev/pg/compose.yaml,/c/dev/pg/compose.override.yaml\n";
+
+    fn names(snap: Snapshot, path: &str) -> Vec<String> {
+        containers_for(&Ok(snap), Path::new(path))
+            .unwrap()
+            .into_iter()
+            .map(|c| format!("{}/{}/{}", c.name, c.service, c.state))
+            .collect()
+    }
+
+    #[test]
+    fn groups_containers_by_compose_file_without_one_off_runs() {
+        assert_eq!(
+            names(parse_snapshot(PS), "/c/services/nextcloud/compose.yaml"),
+            ["nc_app/app/running", "nc_db/db/paused"]
+        );
+    }
+
+    #[test]
+    fn finds_a_stack_started_with_an_override_file() {
+        assert_eq!(
+            names(parse_snapshot(PS), "/c/dev/pg/compose.yaml"),
+            ["pg/postgres/running"]
+        );
+    }
+
+    #[test]
+    fn a_stack_with_no_containers_is_stopped() {
+        let snap = Ok(parse_snapshot(PS));
+        let status = derive_status(&containers_for(&snap, Path::new("/c/x/compose.yaml")));
+        assert!(status == StackStatus::Stopped);
+    }
+
+    #[test]
+    fn a_failed_docker_call_is_unknown_not_stopped() {
+        let snap = Err("daemon unreachable".to_string());
+        let status = derive_status(&containers_for(&snap, Path::new("/c/x/compose.yaml")));
+        assert!(status == StackStatus::Unknown);
     }
 }

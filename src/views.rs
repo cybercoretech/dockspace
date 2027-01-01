@@ -4,7 +4,8 @@
 //! the full page shell.
 
 use crate::dockercmd::{ContainerState, ImageInfo, NetworkInfo, StackStatus, VolumeInfo};
-use crate::scanner::{encode_name, Stack};
+use crate::scanner::{encode_name, is_web_url, Stack};
+use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag};
 
 pub fn layout(body: &str) -> String {
     format!(
@@ -145,7 +146,7 @@ pub fn dashboard(cards_html: &str, total: usize) -> String {
   <input id="stack-search" class="text-input search-input" type="search"
          placeholder="Filter by stack or service name&hellip;" oninput="filterStacks(this.value)">
 </div>
-<div id="stack-grid" class="grid" hx-get="/partial/stacks" hx-trigger="every 4s" hx-swap="innerHTML" hx-on::after-swap="filterStacks(document.getElementById('stack-search').value)">
+<div id="stack-grid" class="grid" hx-get="/partial/stacks" hx-trigger="every 4s [!document.hidden]" hx-swap="innerHTML" hx-on::after-swap="filterStacks(document.getElementById('stack-search').value)">
 {cards_html}
 </div>
 <script>
@@ -234,10 +235,12 @@ pub fn stack_card(
     <span class="card-title">{name}</span>
     {badge}
   </div>
+  {about}
   <p class="card-services muted">{services}</p>
   <p class="card-ports">{ports}</p>
   {service_rows}
   {error_banner}
+  {links}
   <div class="card-actions">
     <button hx-post="/stacks/{id}/up" hx-target="#card-{id}" hx-swap="outerHTML" {disabled}>Start</button>
     <button hx-post="/stacks/{id}/down" hx-target="#card-{id}" hx-swap="outerHTML" class="btn-danger" {disabled}>Stop</button>
@@ -247,6 +250,108 @@ pub fn stack_card(
   </div>
 </div>"##,
         name = stack.name,
+        about = stack
+            .info
+            .about
+            .as_deref()
+            .map(|a| format!(r#"<p class="card-about">{}</p>"#, escape(a)))
+            .unwrap_or_default(),
+        links = card_links(stack, status, working),
+    )
+}
+
+/// The Open / Guide / Docs / Source row. App links are only live while the
+/// stack is up, so a stopped card never sends you to a dead page.
+fn card_links(stack: &Stack, status: &StackStatus, working: bool) -> String {
+    let up = !working && matches!(status, StackStatus::Running | StackStatus::Partial);
+    let external = |label: &str, url: &str| {
+        format!(
+            r#"<a href="{}" target="_blank" rel="noopener noreferrer">{} &#8599;</a>"#,
+            escape(url),
+            escape(label)
+        )
+    };
+    let mut links = Vec::new();
+    for app in &stack.info.open {
+        links.push(if up {
+            external(&app.label, &app.url)
+        } else {
+            format!(
+                r#"<span class="link-off" title="Start this stack first">{}</span>"#,
+                escape(&app.label)
+            )
+        });
+    }
+    if stack.has_guide {
+        links.push(format!(
+            r#"<a href="/stacks/{}/guide">Guide</a>"#,
+            encode_name(&stack.name)
+        ));
+    }
+    if let Some(url) = &stack.info.docs {
+        links.push(external("Docs", url));
+    }
+    if let Some(url) = &stack.info.source {
+        links.push(external("Source", url));
+    }
+    if links.is_empty() {
+        return String::new();
+    }
+    format!(r#"<nav class="card-links">{}</nav>"#, links.concat())
+}
+
+/// Renders a stack's README.md as HTML. Raw HTML in the file is shown as
+/// text and links that aren't plain web links go nowhere, because this page
+/// shares an origin with the buttons that control Docker.
+pub fn render_guide(markdown: &str) -> String {
+    let safe = |url: CowStr<'_>| -> CowStr<'static> {
+        if is_web_url(&url) {
+            url.into_static()
+        } else {
+            "#".into()
+        }
+    };
+    let events = Parser::new_ext(markdown, Options::ENABLE_TABLES).map(|event| match event {
+        Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: safe(dest_url),
+            title,
+            id,
+        }),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Image {
+            link_type,
+            dest_url: safe(dest_url),
+            title,
+            id,
+        }),
+        other => other,
+    });
+    let mut out = String::new();
+    html::push_html(&mut out, events);
+    out
+}
+
+pub fn guide_page(name: &str, markdown: &str) -> String {
+    format!(
+        r#"<div class="window">
+  {titlebar}
+  <div class="window-body guide">
+{body}
+  </div>
+</div>"#,
+        titlebar = titlebar(&format!("{name} — guide"), Some("/")),
+        body = render_guide(markdown)
     )
 }
 
@@ -505,6 +610,7 @@ pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 #[cfg(test)]
@@ -516,5 +622,116 @@ mod theme_studio_tests {
         let html = layout("");
         assert!(html.contains("href=\"http://127.0.0.1:8762/\""));
         assert!(!html.contains("127.0.0.1:8761"));
+    }
+}
+
+#[cfg(test)]
+mod card_link_tests {
+    use super::*;
+    use crate::scanner::{OpenLink, StackInfo};
+
+    fn stack(info: StackInfo, has_guide: bool) -> Stack {
+        Stack {
+            name: "apps/wiki".into(),
+            abs_path: "/c/apps/wiki".into(),
+            compose_file: "compose.yaml".into(),
+            services: vec!["wiki".into()],
+            ports: vec![],
+            info,
+            has_guide,
+        }
+    }
+
+    fn full() -> StackInfo {
+        StackInfo {
+            about: Some("Wiki <b>\"software\"</b>".into()),
+            docs: Some("https://docs.example/".into()),
+            source: Some("https://src.example/".into()),
+            open: vec![OpenLink {
+                label: "Open".into(),
+                url: "http://localhost:20208".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn running_card_shows_every_link() {
+        let html = stack_card(
+            &stack(full(), true),
+            &StackStatus::Running,
+            false,
+            None,
+            None,
+        );
+        for want in [
+            "href=\"http://localhost:20208\"",
+            "href=\"https://docs.example/\"",
+            "href=\"https://src.example/\"",
+            "href=\"/stacks/apps--wiki/guide\"",
+        ] {
+            assert!(html.contains(want), "missing {want} in {html}");
+        }
+    }
+
+    #[test]
+    fn stopped_card_does_not_link_to_an_app_that_is_down() {
+        let html = stack_card(
+            &stack(full(), true),
+            &StackStatus::Stopped,
+            false,
+            None,
+            None,
+        );
+        assert!(!html.contains("href=\"http://localhost:20208\""));
+        assert!(html.contains("Start this stack first"));
+    }
+
+    #[test]
+    fn about_text_is_escaped() {
+        let html = stack_card(
+            &stack(full(), false),
+            &StackStatus::Stopped,
+            false,
+            None,
+            None,
+        );
+        assert!(html.contains("Wiki &lt;b&gt;&quot;software&quot;&lt;/b&gt;"));
+    }
+
+    #[test]
+    fn card_without_details_has_no_link_row() {
+        let html = stack_card(
+            &stack(StackInfo::default(), false),
+            &StackStatus::Running,
+            false,
+            None,
+            None,
+        );
+        assert!(!html.contains("card-links"));
+        assert!(!html.contains("/guide"));
+    }
+
+    #[test]
+    fn background_tabs_do_not_poll() {
+        assert!(dashboard("", 0).contains("every 4s [!document.hidden]"));
+    }
+
+    #[test]
+    fn guide_renders_markdown() {
+        let html =
+            render_guide("# Use\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n[site](https://x.example/)");
+        assert!(html.contains("<h1>Use</h1>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("href=\"https://x.example/\""));
+    }
+
+    #[test]
+    fn guide_neutralises_html_and_unsafe_links() {
+        let html = render_guide("<script>alert(1)</script>\n\nhi <img src=x onerror=y>\n\n[a](javascript:alert(1)) ![p](file:///x)");
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("<img src=x"), "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("file:"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
     }
 }

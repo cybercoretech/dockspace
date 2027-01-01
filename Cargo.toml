@@ -19,3 +19,4 @@ futures-util = "0.3"
 
 # Shared CYBERGRID theme engine.
 cybercore = "0.8"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
